@@ -60,7 +60,7 @@ _run_backbone_forward = hf_mistral._run_backbone_forward
 _run_forward = hf_mistral._run_forward
 
 
-def load_hf_model(model_path, dtype, trust_remote_code=None):
+def load_hf_model(model_path, dtype, trust_remote_code=None, quantization_config=None):
     """Load a Mistral-3-family text decoder from its stock multimodal checkpoint.
 
     Both variants (Mistral-Small-3.2 with a ``mistral`` text backbone, and
@@ -74,9 +74,16 @@ def load_hf_model(model_path, dtype, trust_remote_code=None):
     ``from_pretrained`` also dequantizes automatically: the Ministral-3-14B
     checkpoint is blocked-FP8 (weight + weight_scale_inv per projection), which a
     raw key-remap would load with the wrong shapes — here it comes back as
-    fp16/bf16. The vision tower and projector are dropped to free memory since
-    this is text-only inference.
+    fp16/bf16. ``load_model_common`` passes ``quantization_config`` (from
+    ``hf_adapters.quantization``) so that dequantization is explicit rather than
+    Transformers' no-GPU fallback. The vision tower and projector are dropped to
+    free memory since this is text-only inference.
     """
+    extra = (
+        {}
+        if quantization_config is None
+        else {"quantization_config": quantization_config}
+    )
     from transformers.models.mistral3.modeling_mistral3 import (
         Mistral3ForConditionalGeneration,
     )
@@ -86,6 +93,7 @@ def load_hf_model(model_path, dtype, trust_remote_code=None):
         dtype=dtype,
         device_map="cpu",
         trust_remote_code=trust_remote_code,
+        **extra,
     )
     # Drop the vision tower and multi-modal projector — text-only inference.
     if hasattr(model, "model"):

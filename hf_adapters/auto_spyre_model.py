@@ -438,6 +438,7 @@ class AutoSpyreModel:
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
@@ -459,6 +460,7 @@ class AutoSpyreModel:
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
         move_model_to_spyre(model, module, dtype)
         return model
@@ -481,7 +483,14 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
+        """Load a causal LM for Spyre.
+
+        ``fp8_mode`` applies to FP8 checkpoints: ``"dequantize"`` (default)
+        or ``"weight_only"`` (keep FP8 linear weights resident; see
+        ``hf_adapters.hf_common.load_model_common``).
+        """
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
         )
@@ -496,6 +505,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
 
         def model_generate(
@@ -580,6 +590,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -592,6 +603,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
 
         def model_forward(
@@ -662,6 +674,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -672,6 +685,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
         if model.config.num_labels != 2:
             raise SpyreUnsupportedModelError(
@@ -753,6 +767,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -765,6 +780,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
 
         def model_forward(
@@ -853,6 +869,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -865,6 +882,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
 
         def model_forward(
@@ -934,6 +952,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         """Load with the same dtype as stock HF ``from_pretrained``.
 
@@ -969,6 +988,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             auto_model_cls=cls._auto_model_cls,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
         move_model_to_spyre(model, module, spyre_dtype)
         return model
@@ -1069,6 +1089,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ) -> PreTrainedModel:
         if tp_plan is not None:
             raise SpyreUnsupportedFeatureError(
@@ -1084,6 +1105,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
         text_decoder: PreTrainedModel = get_backbone(model)
 
@@ -1226,6 +1248,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
+        fp8_mode: str = "dequantize",
     ):
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -1238,6 +1261,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            fp8_mode=fp8_mode,
         )
 
         def model_generate(
