@@ -259,6 +259,15 @@ CAUSAL_LM_MODELS = {
         "quant": "fp8",
         "reference": "Qwen/Qwen3-0.6B",
     },
+    "qwen3_fp8_dynamic": {
+        "name": "Qwen3 0.6B FP8-dynamic (per-channel)",
+        "path": "RedHatAI/Qwen3-0.6B-FP8-dynamic",
+        "adapter": "hf_qwen3.py",
+        "size": "0.6b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "Qwen/Qwen3-0.6B",
+    },
     # hf_qwen3_5.py
     "qwen3_5_2b": {
         "name": "Qwen3.5 2B",

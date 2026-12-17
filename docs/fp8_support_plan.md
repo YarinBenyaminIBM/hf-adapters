@@ -327,20 +327,45 @@ Answers to the go/no-go questions below:
 **Memory and speed** (1 PF card, prompt "The capital of France is", greedy, 32 decode steps,
 fresh process per run; resident = `torch.spyre.memory.memory_allocated()` after upload):
 
-| Model / mode | Resident on card | Prefill | Decode, fast steps | Tokens vs `dequantize` |
-|---|---|---|---|---|
-| Qwen3-0.6B-FP8 (block) `dequantize` | 1.40 GB | 22.5 ms | 12.6 ms | — |
-| Qwen3-0.6B-FP8 `weight_only`, `repeat_interleave` | 1.02 GB | 128.5 ms | 80.6 ms (no fast steps) | 33/33 equal |
-| Qwen3-0.6B-FP8 `weight_only`, expansion matmul | 1.04 GB | 77.4 ms | 12.9 ms | first 20 equal, then differ |
-| Llama-3.2-1B FP8-dynamic (channel) `dequantize` | 3.10 GB | 31.4 ms | 23.4 ms | — |
-| Llama-3.2-1B FP8-dynamic `weight_only` | **2.04 GB (−34%)** | **25.2 ms (−20%)** | **17.9 ms (−24%)** | 33/33 equal |
+First pass (one process per row, one prefill each — superseded below except for the
+`repeat_interleave` row, which shows why that expansion was replaced):
 
-- Decode steps alternate fast / slow (~13 → ~84 ms) in **both** modes, including bf16
-  `dequantize`, so the slow steps are host / runtime overhead unrelated to FP8; "fast steps" is
-  the device-bound number. That alternation is worth a separate look (it is most of the decode time).
+| Model / mode | Resident on card | Prefill | Decode, fast steps |
+|---|---|---|---|
+| Qwen3-0.6B-FP8 `weight_only`, `repeat_interleave` | 1.02 GB | 128.5 ms | 80.6 ms (no fast steps) |
+
+**Repeated (2026-12-17):** 3 fresh processes per row; each process times 5 generations
+(prefill + 32 greedy steps) after a warm-up. Per process the median over its 5 reps, then
+mean ± std over the 3 processes. Prefill and decode are **bimodal** (fast ~15–27 ms or slow
+~70–100 ms, in every mode including bf16 `dequantize`), so "fast" = values within 1.5× of the
+fastest; "slow prefills" counts the rest. "Decode mean" is every step, slow ones included —
+what a user sees today.
+
+| Model | Mode | Resident | Prefill, fast | Slow prefills | Decode, fast steps | Decode mean, all steps |
+|---|---|---|---|---|---|---|
+| Llama-3.2-1B FP8-dynamic | dequantize | 3.10 GB | 26.7 ± 0.2 ms | 8/15 | 23.4 ± 0.0 ms | 51.1 ± 0.1 ms |
+| | **weight_only** | **2.04 GB (−34%)** | 25.4 ± 0.2 ms (−5%) | 3/15 | **18.1 ± 0.2 ms (−23%)** | 51.3 ± 0.3 ms |
+| Qwen3-0.6B-FP8 (block) | dequantize | 1.40 GB | 17.1 ± 0.5 ms | 9/15 | 12.9 ± 0.2 ms | 50.5 ± 1.6 ms |
+| | **weight_only** | **1.04 GB (−26%)** | 22.8 ± 1.6 ms (+33%) | 10/15 | 12.9 ± 0.5 ms (=) | 50.2 ± 1.0 ms |
+| Qwen3-0.6B-FP8-dynamic (channel) | dequantize | 1.40 GB | 26.9 ± 16.3 ms* | 11/15 | 13.2 ± 0.1 ms | 51.6 ± 0.2 ms |
+| | **weight_only** | **0.99 GB (−29%)** | 17.7 ± 1.2 ms | 8/15 | 13.1 ± 0.1 ms (=) | 48.7 ± 0.8 ms |
+
+\* one of the three processes had no fast prefill, so this cell is not a fair comparison.
+Greedy tokens were identical across all reps and processes of a row.
+
+What holds up:
+- **Memory: a solid win** (−26% to −34% resident), deterministic.
+- **Decode, device-bound: −23% for Llama (1B), no change for Qwen3-0.6B.** The small model's
+  layers are too small for the halved weight read to show.
+- **Prefill: within a few percent**, except block scales (+33%: the expansion matmul).
+- **End to end today: no speed difference.** Mean decode is ~50 ms in every row because the
+  slow steps (host / runtime, not FP8, also present in bf16) dominate. The FP8 decode gain
+  only reaches users once that overhead is fixed — worth a separate investigation.
+
 - Peak extra memory during a run is the same in both modes (0.073 / 0.047 GB): the dequantized
   bf16 weight is kernel-internal and never becomes a resident allocation.
-- `weight_only` compile time is higher (first run 61 s Llama, 121 s Qwen vs ~20 s).
+- `weight_only` compile time was higher on a cold compile cache (first run 61 s Llama, 121 s Qwen
+  vs ~20 s); with the cache warm it is ~16–19 s in both modes.
 - The Qwen block-scale run with the expansion matmul differs from `dequantize` from token 21
   on (the `repeat_interleave` version matched all 33). Checked: it is a **near-tie, not a bug**.
   At that step the CPU reference's top 3 are "?\n" 20.8, "?" 19.7, "?\n\n" 19.2 — CPU picks the
@@ -368,6 +393,44 @@ Token compare, CPU stock HF vs adapter on Spyre, prefill + 4 greedy decode steps
 The `weight_only` runs used a scratch runner (same functions as
 `test_e2e_token_compare_spyre.py`, loading with `fp8_mode="weight_only"`); the stock test has
 no `fp8_mode` option yet.
+
+**Spyre FP8 test (2026-12-17):** `tests/spyre/test_fp8_spyre.py`, over every `"quant": "fp8"`
+registry entry. `test_checkpoint_is_fp8` reads the config and the safetensors dtypes (every
+`F8_E4M3` weight has a scale; the bf16 sibling has no FP8 scheme). `test_fp8_drift_spyre` runs
+`bf16` (sibling), `dequantize`, `weight_only`: asserts what is on the card (FP8 bytes vs bf16),
+then per step Spyre-vs-CPU cosine ≥ 0.99 with the same greedy token (near-ties < 1.0 logit
+allowed), and prefill cosine vs the bf16 sibling ≥ 0.97. Result: 16/16 pass. Added
+`RedHatAI/Qwen3-0.6B-FP8-dynamic` (per-channel, compressed-tensors) so Qwen3 has both scale
+types.
+
+| Checkpoint | Mode | Min per-step cosine vs CPU | Prefill cosine vs bf16 sibling |
+|---|---|---|---|
+| Qwen/Qwen3-0.6B (sibling) | bf16 | 0.99975 | — |
+| RedHatAI/Qwen3-0.6B-FP8-dynamic | dequantize / weight_only | 0.99983 / 0.99982 | 0.9964 / 0.9965 |
+| Qwen/Qwen3-0.6B-FP8 | dequantize / weight_only | 0.99831 / 0.99968 | 0.9904 / 0.9947 |
+| unsloth/Llama-3.2-1B-Instruct (sibling) | bf16 | 0.99986 | — |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic | dequantize / weight_only | 0.99955 / 0.99969 | 0.9938 / 0.9940 |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8 | dequantize / weight_only | 0.99964 / 0.99964 | 0.9960 / 0.9959 |
+
+All greedy tokens matched CPU (no near-ties needed).
+
+KL divergence (nats, softmax of the logits, same runs). Device KL = max over the 5 steps of
+KL(CPU ‖ Spyre), same checkpoint; quantization KL = KL(bf16 sibling on CPU ‖ FP8), prefill,
+on Spyre and CPU-only. Limits in the test: device ≤ 0.01, quantization ≤ 0.05.
+
+| Checkpoint | Device KL (`dequantize` / `weight_only`) | Quantization KL, Spyre / CPU only |
+|---|---|---|
+| Qwen/Qwen3-0.6B (bf16) | 2.2e-5 | — |
+| RedHatAI/Qwen3-0.6B-FP8-dynamic | 1.5e-5 / 5.1e-6 | 9.6e-5 / 9.7e-5 |
+| Qwen/Qwen3-0.6B-FP8 | 2.4e-5 / 8.9e-5 | 3.3e-4 / 6.3e-4 |
+| unsloth/Llama-3.2-1B-Instruct (bf16) | 7.8e-4 | — |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic | 2.2e-5 / 1.2e-4 | 6.3e-3 / 7.0e-3 |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8 | 8.9e-4 / 4.9e-5 | 1.6e-3 / 1.5e-3 |
+
+FP8 adds no device drift beyond plain bf16's own (≤ 9e-4); the quantization KL on Spyre equals
+the CPU-only one, so it is FP8's own error, not the card's. KL and cosine can disagree:
+Qwen3-0.6B-FP8 `dequantize` prefill has the lowest cosine (0.9983) but a KL of only 2.4e-5 —
+the cosine difference sits in low-probability tokens.
 
 Original checklist:
 

@@ -386,13 +386,16 @@ inside the compiled blocks as FP8 → float16 × scale → bf16 (Spyre has no
 float32, so the device result equals the CPU one up to float16 rounding, not
 bit-for-bit). The weight is stored transposed (`[in, out]`) on the card so the
 dequantize and matmul compile to one kernel with no device re-layout. Measured
-on 1 card: Llama-3.2-1B FP8-dynamic 3.10 → 2.04 GB resident, decode −24%,
-prefill −20% vs `dequantize`; block-scale Qwen3-0.6B-FP8 1.40 → 1.04 GB with
-decode on par and prefill slower. Details in `docs/fp8_support_plan.md` §9.
+on 1 card (3 runs each): resident memory −26% to −34% (Llama-3.2-1B FP8-dynamic
+3.10 → 2.04 GB); device-bound decode −23% on Llama-3.2-1B, unchanged on
+Qwen3-0.6B; prefill within a few percent (block scales +33%). End-to-end decode
+is the same in both modes today, dominated by host / runtime overhead that bf16
+has too. Details in `docs/fp8_support_plan.md` §9.
 
 | Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|
 | Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes / Yes |
+| Qwen3 0.6B FP8-dynamic (`RedHatAI/Qwen3-0.6B-FP8-dynamic`) | qwen3 | per-channel | Yes | 0.996 (1 prompt, measured on Spyre) | Yes / Yes |
 | Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Yes / Yes |
 | Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Yes / Yes |
 
@@ -400,7 +403,11 @@ decode on par and prefill slower. Details in `docs/fp8_support_plan.md` §9.
 loading the same FP8 checkpoint. **Spyre Runs** = greedy top-1 matches the CPU
 reference over prefill + 4 decode steps (`test_e2e_token_compare_spyre.py` for
 `dequantize`; the same comparison with `fp8_mode="weight_only"` for the other),
-5/5 for every row. The cosine column compares prompt logits over
+5/5 for every row. `tests/spyre/test_fp8_spyre.py` checks every row on the card: the checkpoint
+really stores FP8 weights, the card holds FP8 bytes (`weight_only`) or bf16
+(`dequantize`), and the logits stay within cosine 0.99 / KL 0.01 nats of CPU per
+step and cosine 0.97 / KL 0.05 of the bf16 sibling, in `bf16` / `dequantize` /
+`weight_only` modes. The cosine column compares prompt logits over
 four prompts against the unquantized sibling (`"reference"` in
 `tests/model_registry.py`); the difference is quantization error, not adapter
 error. Ministral-3 (blocked FP8) also goes through this path.
