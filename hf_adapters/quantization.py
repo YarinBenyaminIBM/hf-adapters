@@ -773,6 +773,26 @@ class SpyreFP8Linear(nn.Module):
 
 FP8Mode = Literal["dequantize", "weight_only"]
 FP8_MODES: tuple[str, ...] = ("dequantize", "weight_only")
+FP8_MODE_ENV = "HF_ADAPTERS_FP8_MODE"
+
+
+def resolve_fp8_mode(fp8_mode: str | None) -> str:
+    """The FP8 mode to use: the explicit argument, else ``$HF_ADAPTERS_FP8_MODE``.
+
+    Callers that don't pass ``fp8_mode`` (``None``) get ``"dequantize"`` unless
+    the environment variable picks another mode, so a whole run (e.g. the test
+    suite with ``--fp8-mode weight_only``) can switch every FP8 load at once.
+    Unquantized checkpoints ignore the mode either way.
+    """
+    import os
+
+    mode = fp8_mode if fp8_mode is not None else os.environ.get(FP8_MODE_ENV, "")
+    mode = mode or "dequantize"
+    if mode not in FP8_MODES:
+        source = "fp8_mode" if fp8_mode is not None else f"${FP8_MODE_ENV}"
+        raise ValueError(f"{source} must be one of {FP8_MODES}, got {mode!r}")
+    return mode
+
 
 _SCALE_SUFFIXES = ("weight_scale_inv", "weight_scale")
 

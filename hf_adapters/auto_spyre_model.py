@@ -438,7 +438,7 @@ class AutoSpyreModel:
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
@@ -483,12 +483,12 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         """Load a causal LM for Spyre.
 
-        ``fp8_mode`` applies to FP8 checkpoints: ``"dequantize"`` (default)
-        or ``"weight_only"`` (keep FP8 linear weights resident; see
+        ``fp8_mode`` applies to FP8 checkpoints: ``"dequantize"`` (default;
+        ``None`` reads ``$HF_ADAPTERS_FP8_MODE``) or ``"weight_only"`` (keep FP8 linear weights resident; see
         ``hf_adapters.hf_common.load_model_common``).
         """
         module: ModuleType = resolve_adapter_module(
@@ -590,7 +590,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -674,7 +674,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -767,7 +767,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -869,7 +869,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -952,7 +952,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         """Load with the same dtype as stock HF ``from_pretrained``.
 
@@ -1089,7 +1089,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ) -> PreTrainedModel:
         if tp_plan is not None:
             raise SpyreUnsupportedFeatureError(
@@ -1248,7 +1248,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-        fp8_mode: str = "dequantize",
+        fp8_mode: str | None = None,
     ):
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,

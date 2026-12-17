@@ -2893,7 +2893,7 @@ def load_model_common(
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
     direct_to_device: bool = False,
-    fp8_mode: str = "dequantize",
+    fp8_mode: str | None = None,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2926,7 +2926,8 @@ def load_model_common(
             shard-by-shard onto the device. After a direct load the model's
             ``_spyre_direct_placed`` is the number of tensors placed.
         fp8_mode: How an FP8 checkpoint is held (ignored for unquantized
-            ones). ``"dequantize"`` (default) loads every weight as ``dtype``.
+            ones). ``None`` (default) means ``$HF_ADAPTERS_FP8_MODE`` if set,
+            else ``"dequantize"``. ``"dequantize"`` loads every weight as ``dtype``.
             ``"weight_only"`` keeps the checkpoint's FP8 linear weights in
             memory as ``SpyreFP8Linear`` (about half the bytes) and dequantizes
             them inside ``forward``; same numbers as ``"dequantize"``. With
@@ -2957,10 +2958,13 @@ def load_model_common(
 
     # FP8 checkpoints are dequantized while loading (see hf_adapters.quantization);
     # unsupported quantization methods raise SpyreUnsupportedModelError here.
-    from hf_adapters.quantization import FP8_MODES, detect_fp8_scheme, fp8_load_kwargs
+    from hf_adapters.quantization import (
+        detect_fp8_scheme,
+        fp8_load_kwargs,
+        resolve_fp8_mode,
+    )
 
-    if fp8_mode not in FP8_MODES:
-        raise ValueError(f"fp8_mode must be one of {FP8_MODES}, got {fp8_mode!r}")
+    fp8_mode = resolve_fp8_mode(fp8_mode)
     quant_config = _quantization_config(model_path, trust_remote_code)
     quant_kwargs = fp8_load_kwargs(quant_config)
     fp8_scheme = detect_fp8_scheme(quant_config) if fp8_mode == "weight_only" else None

@@ -371,6 +371,10 @@ are held:
 | `"dequantize"` (default) | bf16 | as above |
 | `"weight_only"` | FP8 (`SpyreFP8Linear`: 1-byte weight + float32 scale, dequantized inside `forward`) | bit-identical to `"dequantize"` |
 
+FP8 checkpoints are detected from the config; unquantized ones ignore the mode.
+When `fp8_mode` is not passed, `$HF_ADAPTERS_FP8_MODE` picks it (default
+`dequantize`); the test suite's `--fp8-mode` sets that variable for a whole run.
+
 `weight_only` works with head padding (64→128), the RoPE permutes and
 `tp_plan` (each rank keeps only its shard; the scales are sharded with the
 weight), and its compiled blocks trace with no graph breaks. Not yet with
@@ -407,7 +411,9 @@ reference over prefill + 4 decode steps (`test_e2e_token_compare_spyre.py` for
 really stores FP8 weights, the card holds FP8 bytes (`weight_only`) or bf16
 (`dequantize`), and the logits stay within cosine 0.99 / KL 0.01 nats of CPU per
 step and cosine 0.97 / KL 0.05 of the bf16 sibling, in `bf16` / `dequantize` /
-`weight_only` modes. The cosine column compares prompt logits over
+`weight_only` modes. `make fp8-regression-tests` runs every FP8 row through the
+standard load / smoke / token-compare / multibatch suites once per `fp8_mode`
+(`--fp8-mode`), then `test_fp8_spyre.py`. The cosine column compares prompt logits over
 four prompts against the unquantized sibling (`"reference"` in
 `tests/model_registry.py`); the difference is quantization error, not adapter
 error. Ministral-3 (blocked FP8) also goes through this path.
