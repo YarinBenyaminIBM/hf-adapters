@@ -375,6 +375,50 @@ def quantize_fp8(
     return q, scale
 
 
+def _target_device(
+    fn: Callable[[torch.Tensor], torch.Tensor], bias: torch.Tensor | None
+) -> torch.device:
+    """Device ``fn`` (an ``nn.Module._apply`` function) moves tensors to."""
+    if bias is not None:
+        return bias.device  # already moved by fn
+    probe = fn(torch.zeros(64, dtype=torch.bfloat16))
+    return probe.device
+
+
+def _fp8_to_spyre(
+    weight: torch.Tensor, scale: torch.Tensor, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Upload an FP8 weight and its float16 scale to Spyre.
+
+    A host FP8 tensor copied to Spyre lands in the STANDARD layout, but the
+    device's FP8 kernels (``fp8todl16``) read QFP8CH, so the values come back
+    scrambled (torch-spyre issue 3033). Allocate a QFP8CH tensor with the
+    device quantize op and ``copy_`` the host bytes into it instead, as
+    torch-spyre's own tests do.
+    """
+    zeros = torch.zeros(weight.shape, dtype=torch.float16, device=device)
+    one = torch.ones((), dtype=torch.float16, device=device)
+    q = _spyre_qfp8ch_alloc()(zeros, one)
+    if q.dtype != weight.dtype:
+        raise ValueError(
+            f"Spyre FP8 tensors are {q.dtype}; this layer stores {weight.dtype}"
+        )
+    q.copy_(weight.contiguous())
+    return q, scale.to(device)
+
+
+_QFP8CH_ALLOC: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+
+def _spyre_qfp8ch_alloc() -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    global _QFP8CH_ALLOC
+    if _QFP8CH_ALLOC is None:
+        _QFP8CH_ALLOC = torch.compile(
+            lambda x, s: torch.ops.spyre.quantize_fp8_with_scale(x, s), dynamic=False
+        )
+    return _QFP8CH_ALLOC
+
+
 class SpyreFP8Linear(nn.Module):
     """``nn.Linear`` replacement that keeps its weight in FP8 (weight-only, W8A16).
 
@@ -496,16 +540,47 @@ class SpyreFP8Linear(nn.Module):
 
     def fp8_weight(self) -> torch.Tensor:
         """The stored weight as an FP8 tensor (a view, no copy)."""
+        if self.qweight.dtype in FP8_DTYPES.values():
+            return self.qweight  # on Spyre: stored as FP8 directly
         return self.qweight.view(self.fp8_dtype)
 
+    @property
+    def on_spyre(self) -> bool:
+        return self.qweight.device.type == "spyre"
+
     def dequantize(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-        """Materialize the dense ``[out, in]`` weight in ``dtype``."""
+        """Materialize the dense ``[out, in]`` weight in ``dtype``.
+
+        Host: FP8 -> float32 x float32 scale -> ``dtype`` (Transformers'
+        load-time order, so it matches ``fp8_mode="dequantize"`` exactly).
+        Spyre has no float32: FP8 -> float16 x float16 scale -> ``dtype``
+        (``fp8todl16`` on the device), equal to the host result up to float16
+        rounding of the product.
+        """
+        if self.on_spyre:
+            return self._dequantize_on_spyre(dtype)
         w = self.fp8_weight().to(torch.float32)
         scale = self.weight_scale.to(torch.float32)
         if self.granularity == "block":
             assert self.block_size is not None
             scale = _block_expand(scale, self.block_size, (w.shape[0], w.shape[1]))
         return (w * scale).to(dtype)
+
+    def _dequantize_on_spyre(self, dtype: torch.dtype) -> torch.Tensor:
+        w = self.qweight.to(torch.float16)
+        scale = self.weight_scale  # float16; block grids are row-expanded
+        if self.granularity == "block":
+            assert self.block_size is not None
+            cols, bc = self.in_features, self.block_size[1]
+            # A [rows, cols // bc, bc] reshape has no Spyre stick layout;
+            # repeat_interleave compiles and matches the host expansion.
+            scale = scale.repeat_interleave(bc, dim=1)
+            if scale.shape[1] != cols:
+                scale = scale[:, :cols]
+            w = w * scale
+        else:
+            w = w * scale
+        return w.to(dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bias = None if self.bias is None else self.bias.to(x.dtype)
@@ -514,11 +589,50 @@ class SpyreFP8Linear(nn.Module):
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
     ) -> SpyreFP8Linear:
-        # Keep the scale's float32 dtype through model.to(dtype); follow devices.
-        scale = self.weight_scale
-        super()._apply(fn, recurse)
-        self.weight_scale = scale.to(device=self.weight_scale.device)
+        """Move with the module, but never let a dtype cast touch the FP8 state.
+
+        ``fn`` may cast (``model.to(bf16)``) and may be torch-spyre's DMA
+        upload, which converts every tensor to the model dtype. The FP8 bytes
+        and the scale are therefore moved here, by device only; ``fn`` only
+        sees the bias.
+        """
+        qweight = self._buffers.pop("qweight")
+        scale = self._buffers.pop("weight_scale")
+        if qweight is None or scale is None:
+            raise RuntimeError("SpyreFP8Linear lost its qweight / weight_scale")
+        try:
+            super()._apply(fn, recurse)
+            device = _target_device(fn, self.bias)
+        finally:
+            self._buffers["qweight"] = qweight
+            self._buffers["weight_scale"] = scale
+        if device.type == "spyre" and not self.on_spyre:
+            self._buffers["qweight"], self._buffers["weight_scale"] = _fp8_to_spyre(
+                self.fp8_weight(), self._host_spyre_scale(scale), device
+            )
+        elif device.type != "spyre" and self.on_spyre:
+            self._buffers["qweight"] = qweight.to(device).view(torch.uint8)
+            self._buffers["weight_scale"] = self._scale_from_spyre(scale.to(device))
+        elif device != qweight.device:
+            self._buffers["qweight"] = qweight.to(device)
+            self._buffers["weight_scale"] = scale.to(device)
         return self
+
+    def _host_spyre_scale(self, scale: torch.Tensor) -> torch.Tensor:
+        """Host scale in the device form: float16, block grids row-expanded."""
+        if self.granularity == "block":
+            assert self.block_size is not None
+            scale = scale.repeat_interleave(self.block_size[0], dim=0)[
+                : self.out_features
+            ]
+        return scale.to(torch.float16).contiguous()
+
+    def _scale_from_spyre(self, scale: torch.Tensor) -> torch.Tensor:
+        scale = scale.to(torch.float32)
+        if self.granularity == "block":
+            assert self.block_size is not None
+            scale = scale[:: self.block_size[0]].contiguous()
+        return scale
 
     # --- exact structural edits (padding, permutes, TP shards) -----------------
     #

@@ -1,7 +1,8 @@
 # FP8 Support Plan — hf-adapters
 
-Status (2026-12-15): **Phase 0 and Phase 1 (dense models) implemented and verified on
-CPU (Mac)** — see §7a and §8. MoE deferred; Phases 2–3 need the chip.
+Status (2026-12-17): **Phase 0 and Phase 1 (dense models) verified on CPU and on Spyre** —
+see §7a, §8, §9. `weight_only` keeps FP8 weights resident on the card. MoE deferred; fusion,
+device memory / speed and Phase 3 (FP8 matmul) next.
 
 ## 1. What hf-adapters supports today
 
@@ -292,6 +293,49 @@ None new — same models as Phase 0.
 stick alignment for 1-byte tensors — all Phase 2.
 
 ## 9. Phase 2 — Spyre bring-up (needs chip)
+
+**Results (2026-12-17, dev-spyre, 1 PF card, image
+`icr.io/ai_sw_accel/2.0/next/torch-spyre:amd64-dev`, torch 2.14.1, transformers 5.23.0).**
+
+Answers to the go/no-go questions below:
+- **FP8 tensors on Spyre: yes.** `float8_e4m3fn` / `uint8` round-trip host→device→host exactly.
+  But a host FP8 tensor copied to Spyre lands in the STANDARD layout while the device FP8
+  kernels (`fp8todl16`, the FP8→fp16 convert) read **QFP8CH**, so converting it on the device
+  returns garbage (cosine 0.12) — torch-spyre issue 3033, xfailed in its own tests. Workaround
+  (used by `_fp8_to_spyre`): allocate a QFP8CH tensor with `torch.ops.spyre.quantize_fp8_with_scale`
+  and `copy_` the host bytes into it.
+- **Dequantize inside `torch.compile`: yes, for all three scale layouts**, as
+  FP8 → **float16** × float16 scale → bf16. Spyre has no float32 (scales must be fp16), so the
+  device result matches CPU up to fp16 rounding (layer cosine ≥ 0.99998), not bit-for-bit.
+  Block scales: a `[rows, cols/128, 128]` reshape has no stick layout ("no mechanism to resolve
+  stick incompatibility"); `repeat_interleave` of a row-expanded `[rows, cols/128]` scale compiles.
+- **torch-spyre already has an FP8 matmul** (`aten._scaled_mm` → `spyre.scaled_mm`, weights in
+  a `QFP8WT` layout via `load_model_to_spyre(use_fp8_weights=True)`, per-token activation
+  quantization `spyre.quantscalepertokenfp8`). Scales are applied after the matmul, so it fits
+  per-tensor / per-channel weights directly; 128×128 block scales do not. → Phase 3 is possible.
+- Fusion of the dequantize into the matmul, device memory and speed: **not measured yet**.
+
+Changes: `SpyreFP8Linear._apply` moves the FP8 state by device only (torch-spyre's
+`model.to("spyre")` otherwise DMA-converts every buffer to the model dtype and fails on
+`uint8`); on Spyre the weight is a QFP8CH `float8_e4m3fn` tensor and the scale float16; moving
+back to CPU restores the exact bytes and the float32 scale.
+
+Token compare, CPU stock HF vs adapter on Spyre, prefill + 4 greedy decode steps
+("The capital of France is"):
+
+| Model | `dequantize` | `weight_only` (FP8 resident on card) | max \|logit diff\| (weight_only) |
+|---|---|---|---|
+| Qwen/Qwen3-0.6B (bf16 baseline) | 5/5 | — | — |
+| Qwen/Qwen3-0.6B-FP8 (block) | 5/5 | 5/5 (196/196 FP8 layers on `spyre:0`) | 0.25–0.70 |
+| RedHatAI Llama-3.2-1B FP8-dynamic (channel, head_dim 64→128) | 5/5 | 5/5 (112/112) | 0.20–0.31 |
+| RedHatAI Llama-3.2-1B FP8 (tensor, static act) | 5/5 | 5/5 (112/112) | 0.19–0.38 |
+
+(The bf16 baseline's own max diffs are 0.31–0.47: same range — Spyre's bf16/fp16 numerics, not FP8.)
+The `weight_only` runs used a scratch runner (same functions as
+`test_e2e_token_compare_spyre.py`, loading with `fp8_mode="weight_only"`); the stock test has
+no `fp8_mode` option yet.
+
+Original checklist:
 
 Go/no-go questions:
 - Can `float8_e4m3fn` tensors be allocated on / copied to `spyre`?

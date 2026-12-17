@@ -378,18 +378,27 @@ weight), and its compiled blocks trace with no graph breaks. Not yet with
 memory is still the bf16 model's. Measured on CPU (decoder linear weights /
 whole model): Qwen3-0.6B-FP8 0.88 → 0.44 GB / 1.50 → 1.06 GB; Llama-3.2-1B
 FP8 and FP8-dynamic 2.28 → 1.14 GB / 3.33 → 2.19 GB, every FP8 linear
-converted and greedy logits bit-identical. Spyre support for FP8 tensors (and
-whether its compiler fuses the dequantize into the matmul) is not verified
-yet; see `docs/fp8_support_plan.md`.
+converted and greedy logits bit-identical.
 
-| Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs |
+On Spyre, `weight_only` keeps the weights on the card as `float8_e4m3fn`
+(in torch-spyre's QFP8CH layout) with float16 scales, and dequantizes them
+inside the compiled blocks as FP8 → float16 × scale → bf16 (Spyre has no
+float32, so the device result equals the CPU one up to float16 rounding, not
+bit-for-bit). Whether the compiler fuses that dequantize into the matmul, and
+the device memory / speed gain, are not measured yet; see
+`docs/fp8_support_plan.md`.
+
+| Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|
-| Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Not run |
-| Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Not run |
-| Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Not run |
+| Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes / Yes |
+| Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Yes / Yes |
+| Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Yes / Yes |
 
 **CPU Accurate** = `test_adapter_cpu_accuracy.py` greedy text matches stock HF
-loading the same FP8 checkpoint. The cosine column compares prompt logits over
+loading the same FP8 checkpoint. **Spyre Runs** = greedy top-1 matches the CPU
+reference over prefill + 4 decode steps (`test_e2e_token_compare_spyre.py` for
+`dequantize`; the same comparison with `fp8_mode="weight_only"` for the other),
+5/5 for every row. The cosine column compares prompt logits over
 four prompts against the unquantized sibling (`"reference"` in
 `tests/model_registry.py`); the difference is quantization error, not adapter
 error. Ministral-3 (blocked FP8) also goes through this path.
