@@ -22,10 +22,10 @@ compiled block functions.
 """
 
 import functools
+import importlib
 import inspect
 import math
 import os
-import sys
 import time
 import warnings
 import weakref
@@ -633,7 +633,9 @@ def named_moe_prefill_inputs(x, gate, up, down):
         yield
         return
 
-    named_dims = sys.modules["torch_spyre._inductor.wsr.propagate_named_dims"]
+    named_dims = importlib.import_module(
+        "torch_spyre._inductor.wsr.propagate_named_dims"
+    )
     batch, tokens, _ = (1, *x.shape) if x.ndim == 2 else x.shape
     input_names = ("T", "H") if x.ndim == 2 else ("B", "T", "H")
     experts, hidden, intermediate = gate.shape
