@@ -1,8 +1,9 @@
 # FP8 Support Plan — hf-adapters
 
 Status (2026-12-17): **Phase 0 and Phase 1 (dense models) verified on CPU and on Spyre** —
-see §7a, §8, §9. `weight_only` keeps FP8 weights resident on the card. MoE deferred; fusion,
-device memory / speed and Phase 3 (FP8 matmul) next.
+see §7a, §8, §9. `weight_only` keeps FP8 weights resident on the card. **MoE (OLMoE) verified
+on Spyre in both modes** — §9a: `weight_only` halves card memory (12.9 → 6.6 GB) but decode
+is 4.4× slower (expert-pool gather). Fusion, MoE decode speed and Phase 3 (FP8 matmul) next.
 
 ## 1. What hf-adapters supports today
 
@@ -275,7 +276,7 @@ None new — same models as Phase 0.
 2. Make the helpers in §5 scale-aware, with the per-module dequantize fallback.
 3. TP sharding of scales (CPU TP tests already exist: `tests/cpu/test_spyre_tensor_parallel.py`).
 4. Optional: `quantize_to_fp8(model)` for bf16 checkpoints (per-row absmax / 448).
-5. MoE expert stacks — after dense works (no local MoE FP8 model small enough; use a tiny random one).
+5. MoE expert stacks — done for OLMoE on Spyre (2026-12-17), see §9a.
 
 ### Tests
 | Test | Checks |
@@ -444,6 +445,86 @@ Go/no-go questions:
 Then: `tests/spyre/test_e2e_smoke_spyre.py` / `test_e2e_token_compare_spyre.py` on the FP8 set in
 both modes, memory via `measure_direct_load_memory.py`, speed via `benchmarks/`.
 
+## 9a. MoE FP8 checkpoints (2026-12-17, Spyre, 1 card)
+
+**Model.** `nm-testing/OLMoE-1B-7B-0924-Instruct-FP8` (registry `olmoe_1b_7b_instruct_fp8`,
+adapter `hf_olmoe.py`): compressed-tensors, per-tensor static FP8 on every attention and
+expert projection, routers (`mlp.gate`) and `lm_head` bf16; 64 experts, top-8, 16 layers;
+7.1 GB. bf16 sibling `allenai/OLMoE-1B-7B-0924-Instruct`. The smallest FP8 MoE whose
+architecture the repo runs on Spyre: `granite-4.0-h-tiny-FP8` has Mamba layers (unsupported),
+`Qwen/Qwen3.6-35B-A3B-FP8` (128×128 blocks, 37 GB) is the larger next target, no Gemma 4 MoE
+FP8 exists on the Hub.
+
+**`dequantize`** worked without code changes (Transformers fuses and dequantizes the
+per-expert tensors on load).
+
+**`weight_only` — FP8 experts.** Transformers 5 keeps the experts as fused 3-D parameters
+(`gate_up_proj` `[E, 2I, H]`, `down_proj` `[E, H, I]`), not `nn.Linear`s, so `SpyreFP8Linear`
+cannot replace them. Instead:
+- `convert_to_spyre_fp8` collects the checkpoint's `experts.<e>.{gate,up,down}_proj` FP8
+  tensors per layer into `FP8ExpertWeights` (`quantization.py`): FP8 in the fused shapes plus
+  one float32 scale per expert output row (a per-tensor scale repeated — exact; per-channel
+  fits as is). It checks the result dequantizes bit-identically to the loaded parameters,
+  drops them, and swaps the experts class for a subclass whose `gate_up_proj` / `down_proj`
+  dequantize on access, so the stock host forward (CPU references) still works.
+- `prepare_moe_expert_weights(..., fp8_experts=True)` (`hf_common.py`) uploads FP8 pools in the
+  dense path's matmul shapes (gate/up `[E, H, I]`, down `[E, I, H]`) through the same QFP8CH
+  allocation as `SpyreFP8Linear` (torch-spyre issue 3033 — a probe showed the plain MoE DMA of
+  a 3-D FP8 pool reads back scrambled), plus fp16 `[E, 1, F]` scale pools.
+- The decode and prefill expert loops (`weight_scales=`) gather each FP8 expert tile with its
+  scale tile, convert FP8 → fp16 × scale → compute dtype in the tile, then run the matmuls.
+  Attention and dense layers stay on `SpyreFP8Linear`.
+
+Spyre-specific fixes found on the way: the multiply stays in fp16 (bf16 × fp16 promotes to
+float32, which the compiled matmul rejects); and the decode expert index is widened through
+fp16 instead of fp32 for FP8 pools — the fp32 widening leaves the index in the
+`DL16_TO_FP32` arrangement, and the gather then has two non-STANDARD operands (index and the
+QFP8CH pool), which the backend rejects. The fp16 widening keeps the index STANDARD (probe:
+6/6 routings exact at 64 experts / top-8; ids < 2048 are exact in fp16).
+
+**Results (Spyre).**
+
+| Test | `dequantize` | `weight_only` |
+|---|---|---|
+| `test_moe_decode_spyre.py` (synthetic) | 8/8 | — |
+| `test_moe_prefill_work_division_spyre.py` (synthetic) | 10/10 | — |
+| `test_e2e_smoke_spyre.py --model-path …` | pass | pass |
+| `test_e2e_token_compare_spyre.py --model-path …` | 5/5 top-1 | 5/5 top-1 (max \|diff\| 0.25–1.38) |
+| `test_fp8_spyre.py` (is-FP8, bf16 sibling, drift) | 3/3 | 1/1 (64 FP8 linears + 16 FP8 expert layers on `spyre:0`) |
+| `tests/run_fp8_regression.sh` (`MODEL_PATH=…`): load / smoke / token-compare / multibatch | 4/4 | 4/4 (then `test_fp8_spyre.py` 4/4) |
+
+| Mode | Min per-step cosine vs CPU | Max device KL | Prefill cosine / KL vs bf16 sibling (CPU-only FP8 KL) |
+|---|---|---|---|
+| bf16 (sibling) | 0.99569 | 7.1e-3 | — |
+| `dequantize` | 0.99910 | 5.0e-3 | 0.9961 / 3.0e-3 (1.3e-3) |
+| `weight_only` | 0.99853 | 2.2e-3 | 0.9961 / 1.2e-3 (1.3e-3) |
+
+Card memory and speed (`torch.spyre.memory.memory_allocated` after the move; prefill of
+"The capital of France is" + 32 greedy decode steps, 3 reps after a warm-up; both modes
+produce the same 33 tokens):
+
+| Mode | Resident on card | Prefill | Decode (median fast step) |
+|---|---|---|---|
+| `dequantize` | 12.89 GB | 856–891 ms | 53.1–53.6 ms |
+| `weight_only` | **6.65 GB (−48%)** | 817–832 ms | 237.2–237.7 ms (**4.4× slower**) |
+
+The experts are ~94% of the weights, so memory drops almost by half. Decode is the open item:
+unlike the dense models (−23% decode), the selected-expert gather is slow. Likely cause (not
+yet measured): the QFP8CH allocation places the expert dim *inside* the stick dims (device
+layout `[C, F/128, E, 128]` for an `[E, C, F]` pool, seen in the probe), so gathering one
+expert reads 128-byte sticks scattered over the whole pool, while bf16 pools are expert-major
+(`[E, C, F/64, 64]`). Next: an expert-major FP8 layout (or a per-expert QFP8CH allocation
+viewed as one pool), then re-measure.
+
+Also found: `named_moe_prefill_inputs` read `torch_spyre._inductor.wsr.propagate_named_dims`
+from `sys.modules`, a `KeyError` when nothing had imported it yet (8/10 prefill work-division
+tests failed when that file ran alone); it now imports the module.
+
+Limits: FP8 pools only for adapters that pass the scales (OLMoE); Gemma 4 MoE / Qwen3.5 MoE,
+chunked decode (`decode_chunks > 1`) and 128×128 block scales on experts fall back to
+dequantized experts with a warning (those fallbacks are not yet exercised on Spyre — no small
+FP8 checkpoint); expert-parallel / TP-sharded FP8 experts are not supported.
+
 ## 10. Phase 3 — W8A8 (only if Spyre has an FP8 matmul)
 
 Dynamic per-token activation quantization (`amax → scale → e4m3`), FP8 matmul, rescale;
@@ -452,7 +533,7 @@ the existing `evals/` (GSM8K, MMLU).
 
 ## 11. Later targets
 `ibm-granite/granite-4.1-30b-fp8` (granite, TP), `Qwen/Qwen3-30B-A3B-Instruct-2507-FP8`
-(first MoE), `Qwen/Qwen3-4B-Instruct-2507-FP8`, `Qwen/Qwen3-8B-FP8`, Ministral-3 moved onto the new path.
+(MoE, but `qwen3_moe` has no adapter yet), `Qwen/Qwen3.6-35B-A3B-FP8` (MoE, 128×128 blocks on the experts), `Qwen/Qwen3-4B-Instruct-2507-FP8`, `Qwen/Qwen3-8B-FP8`, Ministral-3 moved onto the new path.
 
 ## 12. Risks
 - Spyre FP8 dtype support unknown — Phase 1 may only save host memory until `torch_spyre` supports it.
