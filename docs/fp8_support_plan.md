@@ -341,9 +341,13 @@ fresh process per run; resident = `torch.spyre.memory.memory_allocated()` after 
 - Peak extra memory during a run is the same in both modes (0.073 / 0.047 GB): the dequantized
   bf16 weight is kernel-internal and never becomes a resident allocation.
 - `weight_only` compile time is higher (first run 61 s Llama, 121 s Qwen vs ~20 s).
-- Open: the Qwen block-scale run with the expansion matmul differs from `dequantize` from token
-  21 on (the `repeat_interleave` version matched all 33). The expansion is exact on paper; check
-  whether that step is a near-tie or a device rounding difference before relying on it.
+- The Qwen block-scale run with the expansion matmul differs from `dequantize` from token 21
+  on (the `repeat_interleave` version matched all 33). Checked: it is a **near-tie, not a bug**.
+  At that step the CPU reference's top 3 are "?\n" 20.8, "?" 19.7, "?\n\n" 19.2 — CPU picks the
+  first, Spyre bf16 `dequantize` the second, Spyre FP8 `weight_only` the third (0.5 logit apart,
+  inside Spyre's bf16 noise of 0.31–0.47 on the plain bf16 model). Both expansions give a
+  bit-for-bit identical dequantized weight on the device, and runs are deterministic (same
+  tokens on reruns), so the difference is the fused kernel's arithmetic order tipping a tie.
 
 Changes: `SpyreFP8Linear._apply` moves the FP8 state by device only (torch-spyre's
 `model.to("spyre")` otherwise DMA-converts every buffer to the model dtype and fails on
