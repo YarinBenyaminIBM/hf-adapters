@@ -432,6 +432,64 @@ the CPU-only one, so it is FP8's own error, not the card's. KL and cosine can di
 Qwen3-0.6B-FP8 `dequantize` prefill has the lowest cosine (0.9983) but a KL of only 2.4e-5 —
 the cosine difference sits in low-probability tokens.
 
+### FP8 + tensor parallelism on Spyre (2026-12-17, 2 PF cards, torchrun, TP=2)
+
+**Root cause of the failure.** Under `tp_plan`, Transformers loads each weight
+by calling the TP shard operation with the rank's card as the target device, and
+only then runs the checkpoint's converter (`Fp8Dequantize` /
+`CompressedTensorsDequantize`). Our `SpyreShardOperation` DMA'd the FP8 shard
+and its scale straight to the card, so the dequantize (an fp32 upcast and
+multiply) ran on Spyre and failed in the compiler (`no_feasible_layout`); a raw
+FP8 host→device copy also lands in the wrong layout (torch-spyre #3033). Without
+TP, loading uses `device_map="cpu"`, so the same converter ran on the host.
+
+**Fix (`hf_adapters/spyre_tensor_parallel.py`, `hf_adapters/quantization.py`).**
+- `SpyreShardOperation` keeps FP8 converter inputs (FP8 weight shards, and scales
+  when the converter asks for the checkpoint dtype) on the host, and records the
+  target card and DMA layout (linear / embedding / default) for the parameter.
+- `spyre_tp_loading` wraps `set_param_for_module`: the converted bf16 shard is
+  copied to the card with the same layout-aware DMA an unquantized shard gets.
+  Only this rank's shard is ever dequantized; no rank holds the full model.
+- `spyre_tp_loading` also wraps `_tied_params_are_equal`. FP8 exports store
+  `lm_head` next to the tied `embed_tokens`, and Transformers compared them with
+  `torch.equal`, which Spyre lacks. The comparison now runs on the host and all
+  ranks agree through an all-reduce. This affects any TP checkpoint that stores
+  both tied weights, not only FP8 ones.
+- `weight_only`: `convert_to_spyre_fp8` already slices the FP8 bytes and scales
+  per rank on the host (`shard_fp8_linear_for_tp`). Two changes: its bit-exact
+  verify now runs on the host, before the layer moves to the card (it used
+  `torch.equal` on Spyre); and it runs `gc.collect()` after replacing layers
+  that were already on the card. The TP forward wrappers form reference cycles,
+  so the replaced bf16 shards otherwise stayed allocated (+0.2 to +0.9 GB per
+  rank).
+
+**Results.** "The capital of France is", greedy (generation stops at EOS before
+16 tokens). 1-card reference = `dequantize` on 1 card.
+
+| Checkpoint | Scales | Tokens 2 cards vs 1 card (`dequantize` / `weight_only`) | Resident / rank, `dequantize` → `weight_only` | Peak host RSS / rank |
+|---|---|---|---|---|
+| Qwen/Qwen3-0.6B-FP8 | 128×128 block | equal / equal | 0.99 → 0.82 GB | 1.7 GB |
+| RedHatAI/Qwen3-0.6B-FP8-dynamic | per-channel | equal / equal | 0.99 → 0.79 GB | 1.7 GB |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic | per-channel | equal / equal | 2.04 → 1.51 GB | 2.5 GB |
+| RedHatAI/Llama-3.2-1B-Instruct-FP8 | per-tensor, static act | equal / equal | 2.04 → 1.51 GB | 2.5 GB |
+
+For comparison, Llama-3.2-1B-Instruct-FP8 on 1 card in `dequantize` holds
+3.10 GB on the card and peaks at 5.6 GB host RSS. In `weight_only`, every rank
+holds its shard as `float8_e4m3fn` on its own card. Column-parallel layers keep
+half the out-features (Qwen `q_proj` 2048×1024 → 1024×1024; Llama `q_proj`,
+padded to 4096 out-features, keeps 2048 per rank). Row-parallel `o_proj` /
+`down_proj` keep half the in-features. The scales are sliced to match: block
+`[in, out/128]`, channel `[1, out]`, tensor `[1, 1]`.
+
+`tests/spyre/test_tp_fp8_spyre.py` (`SPYRE_DEVICES=0,1 torchrun
+--nproc-per-node=2 -m pytest`, skipped unless WORLD_SIZE == 2) builds a tiny
+Qwen3 FP8 checkpoint in each scale layout. The checkpoint stores both tied
+weights. The test loads it in both modes and checks the per-rank FP8 shard
+shapes, devices and scale sizes. It also checks that greedy tokens and logits
+(atol 0.1) match stock HF on the host with the same dequantized weights:
+6/6 pass. Per-tensor has one near-tie flip (top-2 gap 0.031, in both modes),
+which the test allows only below a 0.2 gap.
+
 Original checklist:
 
 Go/no-go questions:
