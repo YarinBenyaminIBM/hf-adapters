@@ -384,9 +384,11 @@ On Spyre, `weight_only` keeps the weights on the card as `float8_e4m3fn`
 (in torch-spyre's QFP8CH layout) with float16 scales, and dequantizes them
 inside the compiled blocks as FP8 → float16 × scale → bf16 (Spyre has no
 float32, so the device result equals the CPU one up to float16 rounding, not
-bit-for-bit). Whether the compiler fuses that dequantize into the matmul, and
-the device memory / speed gain, are not measured yet; see
-`docs/fp8_support_plan.md`.
+bit-for-bit). The weight is stored transposed (`[in, out]`) on the card so the
+dequantize and matmul compile to one kernel with no device re-layout. Measured
+on 1 card: Llama-3.2-1B FP8-dynamic 3.10 → 2.04 GB resident, decode −24%,
+prefill −20% vs `dequantize`; block-scale Qwen3-0.6B-FP8 1.40 → 1.04 GB with
+decode on par and prefill slower. Details in `docs/fp8_support_plan.md` §9.
 
 | Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|

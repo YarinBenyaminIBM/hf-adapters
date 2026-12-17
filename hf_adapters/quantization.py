@@ -555,7 +555,8 @@ class SpyreFP8Linear(nn.Module):
         load-time order, so it matches ``fp8_mode="dequantize"`` exactly).
         Spyre has no float32: FP8 -> float16 x float16 scale -> ``dtype``
         (``fp8todl16`` on the device), equal to the host result up to float16
-        rounding of the product.
+        rounding of the product. On Spyre this returns a transposed view
+        (the weight is stored ``[in, out]``, see ``_dequantize_on_spyre_t``).
         """
         if self.on_spyre:
             return self._dequantize_on_spyre(dtype)
@@ -566,24 +567,36 @@ class SpyreFP8Linear(nn.Module):
             scale = _block_expand(scale, self.block_size, (w.shape[0], w.shape[1]))
         return (w * scale).to(dtype)
 
-    def _dequantize_on_spyre(self, dtype: torch.dtype) -> torch.Tensor:
+    def _dequantize_on_spyre_t(self, dtype: torch.dtype) -> torch.Tensor:
+        """Dense ``[in, out]`` (transposed) weight on Spyre.
+
+        On Spyre the weight is stored transposed: dequantizing ``[in, out]``
+        yields the stick layout the matmul reads, so no device re-layout
+        (``ReStickifyOpHBM``) runs between the convert and the matmul.
+        """
         w = self.qweight.to(torch.float16)
-        scale = self.weight_scale  # float16; block grids are row-expanded
+        scale = self.weight_scale  # float16, transposed; block grids row-expanded
         if self.granularity == "block":
             assert self.block_size is not None
-            cols, bc = self.in_features, self.block_size[1]
-            # A [rows, cols // bc, bc] reshape has no Spyre stick layout;
-            # repeat_interleave compiles and matches the host expansion.
-            scale = scale.repeat_interleave(bc, dim=1)
-            if scale.shape[1] != cols:
-                scale = scale[:, :cols]
-            w = w * scale
-        else:
-            w = w * scale
-        return w.to(dtype)
+            # Expand the block columns with a 0/1 matmul ([in, out/br] @
+            # [out/br, out]): exact, and ~3.6x faster on Spyre than
+            # repeat_interleave (a [in, out/br, br] reshape does not compile).
+            expand = self._buffers.get("scale_expand")
+            if expand is None:
+                raise RuntimeError(
+                    "block-scale SpyreFP8Linear on Spyre lost scale_expand"
+                )
+            scale = scale @ expand
+        return (w * scale).to(dtype)
+
+    def _dequantize_on_spyre(self, dtype: torch.dtype) -> torch.Tensor:
+        return self._dequantize_on_spyre_t(dtype).t()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bias = None if self.bias is None else self.bias.to(x.dtype)
+        if self.on_spyre:
+            out = torch.matmul(x, self._dequantize_on_spyre_t(x.dtype))
+            return out if bias is None else out + bias
         return F.linear(x, self.dequantize(x.dtype), bias)
 
     def _apply(
@@ -598,6 +611,7 @@ class SpyreFP8Linear(nn.Module):
         """
         qweight = self._buffers.pop("qweight")
         scale = self._buffers.pop("weight_scale")
+        expand = self._buffers.pop("scale_expand", None)
         if qweight is None or scale is None:
             raise RuntimeError("SpyreFP8Linear lost its qweight / weight_scale")
         try:
@@ -606,12 +620,23 @@ class SpyreFP8Linear(nn.Module):
         finally:
             self._buffers["qweight"] = qweight
             self._buffers["weight_scale"] = scale
+            if expand is not None:
+                self._buffers["scale_expand"] = expand
         if device.type == "spyre" and not self.on_spyre:
             self._buffers["qweight"], self._buffers["weight_scale"] = _fp8_to_spyre(
-                self.fp8_weight(), self._host_spyre_scale(scale), device
+                self.fp8_weight().t().contiguous(),
+                self._host_spyre_scale(scale),
+                device,
             )
+            if self.granularity == "block":
+                self._buffers["scale_expand"] = self._block_expand_matrix().to(device)
+                self._non_persistent_buffers_set.add("scale_expand")
         elif device.type != "spyre" and self.on_spyre:
-            self._buffers["qweight"] = qweight.to(device).view(torch.uint8)
+            self._buffers.pop("scale_expand", None)
+            self._non_persistent_buffers_set.discard("scale_expand")
+            self._buffers["qweight"] = (
+                qweight.to(device).t().contiguous().view(torch.uint8)
+            )
             self._buffers["weight_scale"] = self._scale_from_spyre(scale.to(device))
         elif device != qweight.device:
             self._buffers["qweight"] = qweight.to(device)
@@ -619,20 +644,34 @@ class SpyreFP8Linear(nn.Module):
         return self
 
     def _host_spyre_scale(self, scale: torch.Tensor) -> torch.Tensor:
-        """Host scale in the device form: float16, block grids row-expanded."""
+        """Host scale in the device form: float16, transposed like the weight.
+
+        Tensor ``[1, 1]``, channel ``[1, out]``, block ``[in, ceil(out/br)]``
+        (the grid transposed, rows expanded to one per input column).
+        """
+        scale = scale.t()
         if self.granularity == "block":
             assert self.block_size is not None
-            scale = scale.repeat_interleave(self.block_size[0], dim=0)[
-                : self.out_features
+            scale = scale.repeat_interleave(self.block_size[1], dim=0)[
+                : self.in_features
             ]
         return scale.to(torch.float16).contiguous()
+
+    def _block_expand_matrix(self) -> torch.Tensor:
+        """0/1 float16 ``[ceil(out/br), out]``: column ``o`` picks block ``o // br``."""
+        assert self.block_size is not None
+        cols = torch.arange(self.out_features)
+        blocks = -(-self.out_features // self.block_size[0])
+        expand = torch.zeros(blocks, self.out_features, dtype=torch.float16)
+        expand[cols // self.block_size[0], cols] = 1
+        return expand
 
     def _scale_from_spyre(self, scale: torch.Tensor) -> torch.Tensor:
         scale = scale.to(torch.float32)
         if self.granularity == "block":
             assert self.block_size is not None
-            scale = scale[:: self.block_size[0]].contiguous()
-        return scale
+            scale = scale[:: self.block_size[1]]
+        return scale.t().contiguous()
 
     # --- exact structural edits (padding, permutes, TP shards) -----------------
     #

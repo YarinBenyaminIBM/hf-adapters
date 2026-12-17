@@ -313,7 +313,37 @@ Answers to the go/no-go questions below:
   a `QFP8WT` layout via `load_model_to_spyre(use_fp8_weights=True)`, per-token activation
   quantization `spyre.quantscalepertokenfp8`). Scales are applied after the matmul, so it fits
   per-tensor / per-channel weights directly; 128×128 block scales do not. → Phase 3 is possible.
-- Fusion of the dequantize into the matmul, device memory and speed: **not measured yet**.
+- **Fusion: one kernel per FP8 linear, but not "free".** With `TORCH_COMPILE_DEBUG=1` each
+  `SpyreFP8Linear` compiles to one sdsc kernel: `fp8todl16` → mul → `batchmatmul`. With the
+  weight stored `[out, in]` the kernel also had a `ReStickifyOpHBM` (re-layout of the
+  dequantized weight through device memory) before the matmul, which made FP8 2× slower than
+  bf16. Storing the weight **transposed `[in, out]` on Spyre** removes it (per-layer, 8192×2048,
+  1 token: bf16 0.40 ms, FP8 `[out,in]` 0.82 ms, FP8 `[in,out]` 0.31 ms).
+- **Block scales:** expanding the `[in, out/128]` scale with `repeat_interleave` cost 3.0 ms on a
+  2048×8192 layer (bf16: 0.38 ms). A 0/1 expansion matmul (`scale @ scale_expand`, exact,
+  `scale_expand` is a non-persistent fp16 `[out/128, out]` buffer made on upload) costs 0.83 ms.
+  Block layers are still ~2× bf16 per layer; channel/tensor layers are faster than bf16.
+
+**Memory and speed** (1 PF card, prompt "The capital of France is", greedy, 32 decode steps,
+fresh process per run; resident = `torch.spyre.memory.memory_allocated()` after upload):
+
+| Model / mode | Resident on card | Prefill | Decode, fast steps | Tokens vs `dequantize` |
+|---|---|---|---|---|
+| Qwen3-0.6B-FP8 (block) `dequantize` | 1.40 GB | 22.5 ms | 12.6 ms | — |
+| Qwen3-0.6B-FP8 `weight_only`, `repeat_interleave` | 1.02 GB | 128.5 ms | 80.6 ms (no fast steps) | 33/33 equal |
+| Qwen3-0.6B-FP8 `weight_only`, expansion matmul | 1.04 GB | 77.4 ms | 12.9 ms | first 20 equal, then differ |
+| Llama-3.2-1B FP8-dynamic (channel) `dequantize` | 3.10 GB | 31.4 ms | 23.4 ms | — |
+| Llama-3.2-1B FP8-dynamic `weight_only` | **2.04 GB (−34%)** | **25.2 ms (−20%)** | **17.9 ms (−24%)** | 33/33 equal |
+
+- Decode steps alternate fast / slow (~13 → ~84 ms) in **both** modes, including bf16
+  `dequantize`, so the slow steps are host / runtime overhead unrelated to FP8; "fast steps" is
+  the device-bound number. That alternation is worth a separate look (it is most of the decode time).
+- Peak extra memory during a run is the same in both modes (0.073 / 0.047 GB): the dequantized
+  bf16 weight is kernel-internal and never becomes a resident allocation.
+- `weight_only` compile time is higher (first run 61 s Llama, 121 s Qwen vs ~20 s).
+- Open: the Qwen block-scale run with the expansion matmul differs from `dequantize` from token
+  21 on (the `repeat_interleave` version matched all 33). The expansion is exact on paper; check
+  whether that step is a near-tie or a device rounding difference before relying on it.
 
 Changes: `SpyreFP8Linear._apply` moves the FP8 state by device only (torch-spyre's
 `model.to("spyre")` otherwise DMA-converts every buffer to the model dtype and fails on
