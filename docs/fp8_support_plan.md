@@ -535,7 +535,9 @@ gathered expert matrices per layer.
 on 2026-12-17 the same code gave 5.0e-3. The bf16 sibling's own numbers moved too (prefill KL
 7.1e-3 → 5e-5): device numerics changed with the image, and this `dequantize` prefill sits
 near the limit (the same 1.354e-2 in two runs: deterministic). Not caused by the FP8 expert
-path, which `dequantize` does not use. With the expert-major pools, the `weight_only`
+path, which `dequantize` does not use: commit `1976b20`, which passed on 2026-12-17, gives the
+identical 1.354e-2 on the new image. The `dequantize` drift limit needs a look against the
+new image (or the image change upstream). With the expert-major pools, the `weight_only`
 regression suites (load / smoke / token-compare / multibatch) pass 4/4 on the new image.
 
 Also found: `named_moe_prefill_inputs` read `torch_spyre._inductor.wsr.propagate_named_dims`
