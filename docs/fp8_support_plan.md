@@ -522,6 +522,37 @@ is unchanged for them. The pod image was rebuilt on 2026-12-22 and has
 bf16 reads 1.9e-2 on both Spyre and CPU (7e-3 before), within the 0.05 limit;
 the CPU reference moved by the same amount.
 
+### FP8 decision models (2026-12-22, Spyre)
+
+`vllm-sr/d3.1-nano-FP8` (Qwen3.5 2B decision model, `AutoModelForDecision`) is
+compressed-tensors FP8 with per-channel weights and dynamic per-token
+activations. `linear_attn.in_proj_*` and the vision tower are left in bf16. The
+FP8 Laya checkpoint on the Hub (`Weidows/laya-multilingual-FP8`) uses its own
+`fp8_scales.json` + `load_fp8.py` format, which `detect_fp8_scheme` does not
+recognize, and is not covered.
+
+`dequantize` passed `test_e2e_decision_compare_spyre.py` as-is. `weight_only`
+failed in `_prepare_attention_projections`: the Qwen3.5 adapter read
+`q_proj.weight` / `k_proj.weight`, which `SpyreFP8Linear` does not have. The fix
+in `hf_qwen3_5.py`:
+- head counts come from `out_features`;
+- the doubled gated `q_proj` is split into query / gate layers with
+  `select_rows`, so the FP8 rows move with their per-channel scales;
+- the existing FP8 branch of `permute_proj_for_rope` handles the RoPE
+  permutation.
+
+| Checkpoint / mode | Decision compare test | FP8 linears on the card | Card memory | Min score cosine vs CPU (same ckpt / bf16 sibling) | Max prob diff (same / bf16) |
+|---|---|---|---|---|---|
+| `d3.1-nano`, bf16 | pass | 0 | 3.78 GB | 0.99999 / — | 0.003 / — |
+| `d3.1-nano-FP8`, `dequantize` | pass | 0 | 3.78 GB | 0.99998 / 0.99998 | 0.017 / 0.027 |
+| `d3.1-nano-FP8`, `weight_only` (before fix) | fail (`AttributeError: weight`) | — | — | — | — |
+| `d3.1-nano-FP8`, `weight_only` | pass | 120, all on `spyre:0` | 2.71 GB (−28%) | 0.99998 / 0.99998 | 0.018 / 0.028 |
+
+The answer types for all 3 questions match the CPU reference in every mode.
+The registry entry `d3_nano_v3_1_fp8` sorts after `d3_nano`, so the default
+decision test still picks `vllm-sr/d3-nano`. Run the FP8 one with
+`--model-path vllm-sr/d3.1-nano-FP8 [--fp8-mode weight_only]`.
+
 Original checklist:
 
 Go/no-go questions:

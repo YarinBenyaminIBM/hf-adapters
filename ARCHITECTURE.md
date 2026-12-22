@@ -277,10 +277,23 @@ head runs on Spyre; the unused vision tower stays on CPU. Text requests only.
 | Model | Backbone | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|----------|---------|--------------|-------------|---------------|-----------|
 | d3 nano (`vllm-sr/d3-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Yes | Yes | Yes |
+| d3.1 nano (`vllm-sr/d3.1-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Not run | Yes | Yes |
+| d3.1 nano FP8 (`vllm-sr/d3.1-nano-FP8`) | Qwen3.5 2B (qwen3\_5), FP8 per-channel | 256 | Yes | Not run | Yes | Yes (`dequantize` / `weight_only`) |
 
 **CPU Accurate** = option argmax matches stock HF `decide` in fp32, option score
 cosine ≥ 0.999. **Spyre Runs** = option argmax matches the CPU reference, score
 cosine ≥ 0.99, option probabilities within 0.05.
+
+FP8 decision checkpoints load through the same `fp8_mode` switch as causal LMs
+(`--fp8-mode` on `test_e2e_decision_compare_spyre.py`). `vllm-sr/d3.1-nano-FP8`
+(compressed-tensors) keeps the MLP, attention and `linear_attn.out_proj` layers in
+FP8 and leaves `linear_attn.in_proj_*` and the vision tower in bf16. In
+`weight_only`, the gated `q_proj` is split into query and gate rows with
+`SpyreFP8Linear.select_rows`, which moves each FP8 row with its scale without
+dequantizing. 120 FP8 linears stay on the card, and card memory drops from
+3.78 GB (bf16 and `dequantize`) to 2.71 GB (−28%). Option scores match stock CPU
+`decide` on the same checkpoint (cosine ≥ 0.99997, probabilities within 0.018)
+and on the bf16 sibling (within 0.028), with the same answers for all 3 questions.
 
 ### Token Classification (NER)
 

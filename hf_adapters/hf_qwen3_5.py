@@ -41,6 +41,7 @@ from hf_adapters.hf_common import (
     run_lm_head,
     text_config,
 )
+from hf_adapters.quantization import SpyreFP8Linear
 
 
 def spyre_tp_replicated_linear_modules(model: nn.Module, tp_size: int) -> set[str]:
@@ -89,6 +90,15 @@ def _dense_mlp(x, mlp):
 def _split_gated_q_projection(attn, num_heads, head_dim):
     """Split per-head ``[query, gate]`` rows from Qwen3.5's doubled q_proj."""
     source = attn.q_proj
+    if isinstance(source, SpyreFP8Linear):
+        # fp8_mode="weight_only": move the FP8 rows and their scales exactly,
+        # without dequantizing.
+        rows = torch.arange(num_heads * 2 * head_dim).view(num_heads, 2, head_dim)
+        source.to("cpu")
+        return (
+            source.select_rows(rows[:, 0].reshape(-1)),
+            source.select_rows(rows[:, 1].reshape(-1)),
+        )
     hidden_size = source.weight.shape[1]
     source_weight = source.weight.detach().to("cpu")
     weights = source_weight.view(num_heads, 2, head_dim, hidden_size)
@@ -526,7 +536,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     value_caches = []
     for layer_type, layer in zip(cfg.layer_types, backbone.layers):
         if layer_type == "full_attention":
-            local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // cfg.head_dim
+            local_kv_heads = layer.self_attn.k_proj.out_features // cfg.head_dim
             key_caches.append(
                 allocate_kv_cache_tensor(
                     batch_size,
@@ -690,8 +700,10 @@ def _setup_qwen3_5_text_decoder(
 
 def _prepare_attention_projections(model, layer, head_dim, rope_permutation):
     """Split and RoPE-permute one Qwen3.5 gated attention projection."""
-    local_query_heads = layer.self_attn.q_proj.weight.shape[0] // (2 * head_dim)
-    local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // head_dim
+    # ``out_features``, not ``weight.shape``: FP8 layers (weight_only) have no
+    # dense ``weight``.
+    local_query_heads = layer.self_attn.q_proj.out_features // (2 * head_dim)
+    local_kv_heads = layer.self_attn.k_proj.out_features // head_dim
     query_projection, gate_projection = _split_gated_q_projection(
         layer.self_attn, local_query_heads, head_dim
     )
