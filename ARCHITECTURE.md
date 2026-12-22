@@ -408,6 +408,16 @@ give exactly the 1-card greedy tokens in both modes. Resident memory per rank,
 Llama load peaks at 5.6 GB). `tests/spyre/test_tp_fp8_spyre.py` (2 ranks)
 covers every scale layout in both modes.
 
+FP8 vision-language models work in both modes too. `convert_to_spyre_fp8` maps
+each checkpoint tensor name through Transformers' own load-time renaming
+(`WeightRenaming` rules and `base_model_prefix`) before it looks up the layer.
+Without that, legacy LLaVA / Mistral3 layouts (`language_model.model.layers.N…`,
+loaded as `model.language_model.layers.N…`) matched no layer and `weight_only`
+silently ran dequantized. On Spyre, `mistralai/Ministral-3-3B-Instruct-2512`
+(FP8 per-tensor text decoder; vision tower, projector and `lm_head` in bf16)
+passes the 5-image vision smoke in both modes. In `weight_only`, all 182 text
+linears hold FP8 bytes on the card, and the vision tower and projector stay bf16.
+
 | Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|
 | Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes / Yes |

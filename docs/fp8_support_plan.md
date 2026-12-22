@@ -490,6 +490,38 @@ shapes, devices and scale sizes. It also checks that greedy tokens and logits
 6/6 pass. Per-tensor has one near-tie flip (top-2 gap 0.031, in both modes),
 which the test allows only below a 0.2 gap.
 
+### FP8 vision-language models (2026-12-22, Spyre)
+
+`mistralai/Ministral-3-3B-Instruct-2512` is itself an FP8 checkpoint: per-tensor
+scales, static activation scales, and `model.vision_tower`,
+`model.multi_modal_projector` and `lm_head` left in bf16. The first Spyre run of
+the vision smoke flow (`test_e2e_smoke_vision_spyre.run_vision_smoke_test` with
+`fp8_mode` injected) passed all 5 images in both modes. However, `weight_only`
+converted **0** layers and warned that 182 FP8 tensors had no matching
+`nn.Linear`. The checkpoint stores the legacy LLaVA layout
+(`language_model.model.layers.0.mlp.down_proj`), which Transformers 5 renames on
+load (`model.language_model.layers.0.mlp.down_proj`), and `convert_to_spyre_fp8`
+looked layers up by the raw checkpoint name.
+
+Fix: `_checkpoint_key_renamer` builds the model's `get_model_conversion_mapping`,
+keeps only the `WeightRenaming` rules (converters change tensors, not names) and
+applies them with `rename_source_key`, including the `base_model_prefix`
+handling. When the model is not a `PreTrainedModel`, it falls back to the
+identity.
+
+| Mode | Vision smoke (5 images) | FP8 linears on the card | FP8 in vision tower / projector |
+|---|---|---|---|
+| `dequantize` | 5/5 pass | 0 (by design) | 0 |
+| `weight_only` before the fix | 5/5 pass | 0 (ran dequantized) | 0 |
+| `weight_only` with the fix | 5/5 pass | 182, all on `spyre:0` | 0 |
+
+`test_fp8_spyre.py` on the same pod with the fix passes 16/16, with no "no layer
+was converted" warning. The dense checkpoints have no renamings, so the lookup
+is unchanged for them. The pod image was rebuilt on 2026-12-22 and has
+`compressed-tensors` 0.21. On it, Llama-3.2-1B FP8-dynamic quantization KL vs
+bf16 reads 1.9e-2 on both Spyre and CPU (7e-3 before), within the 0.05 limit;
+the CPU reference moved by the same amount.
+
 Original checklist:
 
 Go/no-go questions:
