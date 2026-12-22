@@ -372,27 +372,68 @@ def _moe_decode_weight_view(pool, chunks, *, down=False):
 
 
 def _move_moe_fp8_expert_weight(weight):
-    """Upload an FP8 ``[E, C, F]`` expert pool in the layout the convert reads.
+    """Upload an FP8 ``[E, C, F]`` expert pool, expert-major, in QFP8CH sticks.
 
     Like ``quantization._fp8_to_spyre`` (torch-spyre issue 3033): a host FP8
-    tensor copied to Spyre lands in the STANDARD layout, which the device's
-    ``fp8todl16`` misreads, so a QFP8CH tensor is allocated with the device
-    quantize op and the host bytes are copied into it.
+    tensor copied to Spyre lands in the STANDARD arrangement, which the
+    device's ``fp8todl16`` misreads, so a QFP8CH tensor is allocated with the
+    device quantize op and the host bytes are copied into it.
+
+    The quantize op lays a 3-D ``[E, C, F]`` tensor out as
+    ``[C, F/128, E, 128]`` — the experts interleaved stick by stick — so a
+    decode gather of one expert reads sticks spread over the whole pool
+    (~4x slower than the expert-major bf16 pools). Allocated as
+    ``[1, E*C, F]`` instead it is ``[E*C, F/128, 1, 128]``, whose bytes are
+    exactly the expert-major ``[E, C, F/128, 128]`` the bf16 pools use; the
+    pool is then reinterpreted as ``[E, C, F]`` with that layout (no copy).
+    torch-spyre's host copy cannot shuffle QFP8CH into the expert-major layout
+    directly ("Unable to determine the stick dimension").
     """
     if not str(DEVICE).startswith("spyre"):
         return weight
+    from torch_spyre._C import (
+        ElementArrangement,
+        SpyreTensorLayout,
+        get_spyre_tensor_layout,
+        reinterpret_tensor_with_layout,
+    )
+
     from hf_adapters.quantization import _spyre_qfp8ch_alloc
 
-    zeros = torch.zeros(weight.shape, dtype=torch.float16, device=DEVICE)
-    one = torch.ones((), dtype=torch.float16, device=DEVICE)
-    moved = _spyre_qfp8ch_alloc()(zeros, one)
-    del zeros
-    if moved.dtype != weight.dtype:
+    experts, contract, free = weight.shape
+    fp8_stick = 128
+    if free % fp8_stick:
         raise ValueError(
-            f"Spyre FP8 tensors are {moved.dtype}; the experts store {weight.dtype}"
+            f"FP8 expert pool free dim {free} must span whole {fp8_stick}-element "
+            "FP8 sticks"
         )
-    moved.copy_(weight.contiguous())
-    return moved
+    flat_shape = (1, experts * contract, free)
+    zeros = torch.zeros(flat_shape, dtype=torch.float16, device=DEVICE)
+    one = torch.ones((), dtype=torch.float16, device=DEVICE)
+    flat = _spyre_qfp8ch_alloc()(zeros, one)
+    del zeros
+    if flat.dtype != weight.dtype:
+        raise ValueError(
+            f"Spyre FP8 tensors are {flat.dtype}; the experts store {weight.dtype}"
+        )
+    flat_layout = get_spyre_tensor_layout(flat)
+    expected_flat = [experts * contract, free // fp8_stick, 1, fp8_stick]
+    if list(flat_layout.device_size) != expected_flat:
+        raise RuntimeError(
+            f"FP8 expert pool allocated as {list(flat_layout.device_size)}, expected "
+            f"{expected_flat}; the expert-major reinterpretation would misread it"
+        )
+    flat.copy_(weight.contiguous().reshape(flat_shape))
+    layout = SpyreTensorLayout(
+        [experts, contract, free // fp8_stick, fp8_stick],
+        [contract * free, free, fp8_stick, 1],
+        flat_layout.device_dtype,
+        {(0,): experts, (1,): contract, (2, 3): free},
+        ElementArrangement.QFP8CH,
+    )
+    return reinterpret_tensor_with_layout(
+        flat, [experts, contract, free], [contract * free, free, 1], 0, layout
+    )
 
 
 def _pad_last(t, pad, value):

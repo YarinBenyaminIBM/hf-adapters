@@ -423,8 +423,10 @@ error. Ministral-3 (blocked FP8) also goes through this path.
 FP8 expert pools (`FP8ExpertWeights`, uploaded by `prepare_moe_expert_weights(...,
 fp8_experts=True)`) with fp16 per-expert, per-channel scale pools; the expert loops convert
 each gathered expert in the tile. OLMoE FP8 on 1 card: 12.89 → 6.65 GB resident (−48%), same
-greedy tokens as `dequantize`, but decode is 4.4× slower (53 → 237 ms/token, expert gather
-from the QFP8CH pool) — `dequantize` is the faster mode for MoE today. Adapters that don't
+greedy tokens as `dequantize`, prefill −46% (860 → 465 ms) and decode 1.4× slower (55 → 78
+ms/token). The pools are uploaded expert-major (each expert contiguous, like the bf16
+pools); with the device quantize op's default QFP8CH layout the experts interleave and decode
+was 4.4× slower. Adapters that don't
 pass the scales yet (Gemma 4 MoE, Qwen3.5 MoE) keep dequantized experts. Details in
 `docs/fp8_support_plan.md` §9a.
 

@@ -2,8 +2,9 @@
 
 Status (2026-12-17): **Phase 0 and Phase 1 (dense models) verified on CPU and on Spyre** —
 see §7a, §8, §9. `weight_only` keeps FP8 weights resident on the card. **MoE (OLMoE) verified
-on Spyre in both modes** — §9a: `weight_only` halves card memory (12.9 → 6.6 GB) but decode
-is 4.4× slower (expert-pool gather). Fusion, MoE decode speed and Phase 3 (FP8 matmul) next.
+on Spyre in both modes** — §9a: `weight_only` halves card memory (12.9 → 6.6 GB), prefill
+−46%, decode 1.4× `dequantize` (was 4.4× before the expert-major pool layout). Fusion, the
+remaining MoE decode gap and Phase 3 (FP8 matmul) next.
 
 ## 1. What hf-adapters supports today
 
@@ -470,7 +471,8 @@ cannot replace them. Instead:
 - `prepare_moe_expert_weights(..., fp8_experts=True)` (`hf_common.py`) uploads FP8 pools in the
   dense path's matmul shapes (gate/up `[E, H, I]`, down `[E, I, H]`) through the same QFP8CH
   allocation as `SpyreFP8Linear` (torch-spyre issue 3033 — a probe showed the plain MoE DMA of
-  a 3-D FP8 pool reads back scrambled), plus fp16 `[E, 1, F]` scale pools.
+  a 3-D FP8 pool reads back scrambled), laid out expert-major (see "Decode speed" below), plus
+  fp16 `[E, 1, F]` scale pools.
 - The decode and prefill expert loops (`weight_scales=`) gather each FP8 expert tile with its
   scale tile, convert FP8 → fp16 × scale → compute dtype in the tile, then run the matmuls.
   Attention and dense layers stay on `SpyreFP8Linear`.
@@ -500,21 +502,41 @@ QFP8CH pool), which the backend rejects. The fp16 widening keeps the index STAND
 | `weight_only` | 0.99853 | 2.2e-3 | 0.9961 / 1.2e-3 (1.3e-3) |
 
 Card memory and speed (`torch.spyre.memory.memory_allocated` after the move; prefill of
-"The capital of France is" + 32 greedy decode steps, 3 reps after a warm-up; both modes
-produce the same 33 tokens):
+"The capital of France is" + 32 greedy decode steps, 3 reps after a warm-up; every row
+produces the same 33 tokens):
 
 | Mode | Resident on card | Prefill | Decode (median fast step) |
 |---|---|---|---|
-| `dequantize` | 12.89 GB | 856–891 ms | 53.1–53.6 ms |
-| `weight_only` | **6.65 GB (−48%)** | 817–832 ms | 237.2–237.7 ms (**4.4× slower**) |
+| `dequantize` (2026-12-22) | 12.89 GB | 857–865 ms | 55.2–55.3 ms |
+| `weight_only`, interleaved pools (2026-12-17) | 6.65 GB | 817–832 ms | 237.2–237.7 ms (4.4×) |
+| `weight_only`, expert-major pools (2026-12-22) | **6.65 GB (−48%)** | **463–466 ms (−46%)** | **77.2–78.8 ms (1.4×)** |
 
-The experts are ~94% of the weights, so memory drops almost by half. Decode is the open item:
-unlike the dense models (−23% decode), the selected-expert gather is slow. Likely cause (not
-yet measured): the QFP8CH allocation places the expert dim *inside* the stick dims (device
-layout `[C, F/128, E, 128]` for an `[E, C, F]` pool, seen in the probe), so gathering one
-expert reads 128-byte sticks scattered over the whole pool, while bf16 pools are expert-major
-(`[E, C, F/64, 64]`). Next: an expert-major FP8 layout (or a per-expert QFP8CH allocation
-viewed as one pool), then re-measure.
+The experts are ~94% of the weights, so memory drops almost by half.
+
+**Decode speed — the pool layout.** The first `weight_only` version was 4.4× slower at
+decode. Cause, measured with a one-layer decode benchmark (64 experts, top-8, H 2048,
+I 1024, routing included): bf16 pools 3.1–3.4 ms, FP8 pools 13.8 ms. The device quantize op
+that allocates QFP8CH tensors lays an `[E, C, F]` pool out as `[C, F/128, E, 128]` — the
+experts interleaved stick by stick — so gathering one expert reads 128-byte sticks spread
+over the whole pool, while bf16 pools are expert-major (`[E, C, F/64, 64]`). torch-spyre's
+host copy refuses an expert-major QFP8CH layout ("Unable to determine the stick dimension
+for QFP8CH"), so `_move_moe_fp8_expert_weight` allocates the pool as `[1, E·C, F]` instead
+(device `[E·C, F/128, 1, 128]`: byte for byte the expert-major layout), copies the host bytes
+in, and reinterprets it as `[E, C, F]` with the expert-major `[E, C, F/128, 128]` QFP8CH
+layout (`reinterpret_tensor_with_layout`, no copy; convert and gather read back exactly).
+Same benchmark: 4.5 ms (1.45× bf16). On the model: decode 237 → 78 ms, and prefill — which
+walks every expert — now beats `dequantize` (the FP8 pools are half the bytes). The
+remaining decode gap is the in-tile FP8 → fp16 convert and scale multiply of the 24
+gathered expert matrices per layer.
+
+**Drift after the image update.** On the 2026-12-22 image (pod `yarin-benyamin-spyre-dev-moe`)
+`weight_only` passes `test_fp8_spyre.py` (device KL 4.6e-3, min cosine 0.99919), but the
+`dequantize` row failed once on prefill KL 0.0135 > 0.01 (cosine 0.99948, all tokens equal);
+on 2026-12-17 the same code gave 5.0e-3. The bf16 sibling's own numbers moved too (prefill KL
+7.1e-3 → 5e-5): device numerics changed with the image, and this `dequantize` prefill sits
+near the limit (the same 1.354e-2 in two runs: deterministic). Not caused by the FP8 expert
+path, which `dequantize` does not use. With the expert-major pools, the `weight_only`
+regression suites (load / smoke / token-compare / multibatch) pass 4/4 on the new image.
 
 Also found: `named_moe_prefill_inputs` read `torch_spyre._inductor.wsr.propagate_named_dims`
 from `sys.modules`, a `KeyError` when nothing had imported it yet (8/10 prefill work-division
